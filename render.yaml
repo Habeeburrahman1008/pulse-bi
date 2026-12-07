@@ -1,0 +1,33 @@
+databases:
+  - name: pulsebi-postgres
+    plan: free
+    databaseName: pulsebi
+    user: pulsebi_user
+
+services:
+  - type: web
+    name: pulsebi-pos-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn billing_api:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: pulsebi-postgres
+          property: connectionString
+
+  - type: web
+    name: pulsebi-dashboard
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: pulsebi-postgres
+          property: connectionString
+      - key: API_PUBLIC_URL
+        value: https://pulsebi-pos-api.onrender.com
