@@ -1,4 +1,4 @@
-databases:
+﻿databases:
   - name: pulsebi-postgres
     plan: free
     databaseName: pulsebi
@@ -9,10 +9,12 @@ services:
     name: pulsebi-pos-api
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
     startCommand: uvicorn billing_api:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
       - key: DATABASE_URL
         fromDatabase:
           name: pulsebi-postgres
@@ -22,9 +24,11 @@ services:
     name: pulsebi-dashboard
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
     startCommand: streamlit run app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true
     envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
       - key: DATABASE_URL
         fromDatabase:
           name: pulsebi-postgres
