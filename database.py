@@ -2,7 +2,7 @@ import os
 import random
 import uuid
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 import pandas as pd
 from sqlalchemy import create_engine, inspect, text
 
@@ -16,7 +16,7 @@ engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=Tr
 
 
 def init_db() -> None:
-    """Create multi-tenant workspace and transaction tables, migrating older schemas safely."""
+    """Create tables and safely migrate schema columns for owner and last_updated tracking."""
     pk_column = "id INTEGER PRIMARY KEY AUTOINCREMENT" if IS_SQLITE else "id SERIAL PRIMARY KEY"
 
     with engine.begin() as conn:
@@ -24,9 +24,12 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS workspaces (
                 workspace_id TEXT PRIMARY KEY,
                 business_name TEXT NOT NULL,
+                owner_name TEXT NOT NULL DEFAULT 'Not Provided',
+                owner_contact TEXT NOT NULL DEFAULT '-',
                 industry TEXT NOT NULL,
                 monthly_profit_target REAL NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                last_updated TEXT NOT NULL
             )
         """))
 
@@ -50,37 +53,51 @@ def init_db() -> None:
             )
         """))
 
-        # Safely add new columns if upgrading an existing Render PostgreSQL table
         inspector = inspect(engine)
+        if "workspaces" in inspector.get_table_names():
+            ws_cols = {col["name"] for col in inspector.get_columns("workspaces")}
+            if "owner_name" not in ws_cols:
+                conn.execute(text("ALTER TABLE workspaces ADD COLUMN owner_name TEXT NOT NULL DEFAULT 'Not Provided'"))
+            if "owner_contact" not in ws_cols:
+                conn.execute(text("ALTER TABLE workspaces ADD COLUMN owner_contact TEXT NOT NULL DEFAULT '-'"))
+            if "last_updated" not in ws_cols:
+                conn.execute(text("ALTER TABLE workspaces ADD COLUMN last_updated TEXT"))
+                conn.execute(text("UPDATE workspaces SET last_updated = created_at WHERE last_updated IS NULL"))
+
         if "transactions" in inspector.get_table_names():
-            existing_cols = {col["name"] for col in inspector.get_columns("transactions")}
-            if "workspace_id" not in existing_cols:
+            tx_cols = {col["name"] for col in inspector.get_columns("transactions")}
+            if "workspace_id" not in tx_cols:
                 conn.execute(text("ALTER TABLE transactions ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'DEMO-STORE'"))
-            if "grand_total" not in existing_cols:
+            if "grand_total" not in tx_cols:
                 conn.execute(text("ALTER TABLE transactions ADD COLUMN grand_total REAL NOT NULL DEFAULT 0.0"))
 
-        # Ensure an optional DEMO-STORE exists for visitors who want to preview sample charts
         demo_exists = conn.execute(
             text("SELECT COUNT(*) FROM workspaces WHERE workspace_id = 'DEMO-STORE'")
         ).scalar()
         if demo_exists == 0:
+            demo_created = (datetime.now() - timedelta(days=90)).isoformat()
             conn.execute(
                 text("""
-                    INSERT INTO workspaces (workspace_id, business_name, industry, monthly_profit_target, created_at)
-                    VALUES ('DEMO-STORE', :name, :industry, :target, :created_at)
+                    INSERT INTO workspaces (
+                        workspace_id, business_name, owner_name, owner_contact,
+                        industry, monthly_profit_target, created_at, last_updated
+                    ) VALUES (
+                        'DEMO-STORE', :name, 'PulseBI System', 'demo@pulsebi.app',
+                        :industry, :target, :created_at, :last_updated
+                    )
                 """),
                 {
                     "name": "Namma Fresh Mart (Sample Demo)",
                     "industry": "Retail & Supermarket",
                     "target": 450000.0,
-                    "created_at": (datetime.now() - timedelta(days=90)).isoformat(),
+                    "created_at": demo_created,
+                    "last_updated": datetime.now().isoformat(),
                 },
             )
             _seed_demo_data(conn, "DEMO-STORE")
 
 
 def _seed_demo_data(conn, workspace_id: str) -> None:
-    """Seed 60 days of sample transactions strictly for DEMO-STORE."""
     branches = ["Main City Branch", "North Express Store", "No Branch (Online)"]
     catalog = [
         ("Cold Pressed Groundnut Oil (1L)", "Groceries", 240.0, 175.0, 5.0),
@@ -140,32 +157,50 @@ def _seed_demo_data(conn, workspace_id: str) -> None:
     )
 
 
-def create_workspace(business_name: str, industry: str, monthly_target: float) -> Dict:
-    """Create a brand-new empty business database starting from today's date."""
+def create_workspace(
+    business_name: str,
+    owner_name: str,
+    owner_contact: str,
+    industry: str,
+    monthly_target: float,
+) -> Dict:
     ws_id = f"DB-{uuid.uuid4().hex[:6].upper()}"
-    created_ts = datetime.now().isoformat()
+    now_ts = datetime.now().isoformat()
+    clean_owner = owner_name.strip() if owner_name.strip() else "Not Provided"
+    clean_contact = owner_contact.strip() if owner_contact.strip() else "-"
 
     with engine.begin() as conn:
         conn.execute(
             text("""
-                INSERT INTO workspaces (workspace_id, business_name, industry, monthly_profit_target, created_at)
-                VALUES (:ws_id, :name, :industry, :target, :created_at)
+                INSERT INTO workspaces (
+                    workspace_id, business_name, owner_name, owner_contact,
+                    industry, monthly_profit_target, created_at, last_updated
+                ) VALUES (
+                    :ws_id, :name, :owner_name, :owner_contact,
+                    :industry, :target, :created_at, :last_updated
+                )
             """),
             {
                 "ws_id": ws_id,
                 "name": business_name.strip(),
+                "owner_name": clean_owner,
+                "owner_contact": clean_contact,
                 "industry": industry,
                 "target": float(monthly_target),
-                "created_at": created_ts,
+                "created_at": now_ts,
+                "last_updated": now_ts,
             },
         )
 
     return {
         "workspace_id": ws_id,
         "business_name": business_name.strip(),
+        "owner_name": clean_owner,
+        "owner_contact": clean_contact,
         "industry": industry,
         "monthly_profit_target": float(monthly_target),
-        "created_at": created_ts,
+        "created_at": now_ts,
+        "last_updated": now_ts,
     }
 
 
@@ -175,34 +210,110 @@ def get_workspace(workspace_id: str) -> Optional[Dict]:
             text("SELECT * FROM workspaces WHERE workspace_id = :ws_id"),
             {"ws_id": workspace_id.strip().upper()},
         ).mappings().first()
-        return dict(row) if row else None
+        if not row:
+            return None
+        data = dict(row)
+        if not data.get("last_updated"):
+            data["last_updated"] = data["created_at"]
+        return data
 
 
-def list_workspaces() -> List[Dict]:
+def get_all_workspaces_summary() -> pd.DataFrame:
+    """Return every created business database with timestamps, bill counts, sales, and profit."""
+    query = text("""
+        SELECT
+            w.workspace_id,
+            w.business_name,
+            w.owner_name,
+            w.owner_contact,
+            w.industry,
+            w.monthly_profit_target,
+            w.created_at,
+            COALESCE(w.last_updated, w.created_at) AS last_updated,
+            COUNT(t.id) AS total_bills,
+            COALESCE(SUM(t.grand_total), 0) AS total_grand_sales,
+            COALESCE(SUM(t.net_profit), 0) AS total_net_profit
+        FROM workspaces w
+        LEFT JOIN transactions t ON w.workspace_id = t.workspace_id
+        GROUP BY
+            w.workspace_id, w.business_name, w.owner_name, w.owner_contact,
+            w.industry, w.monthly_profit_target, w.created_at, w.last_updated
+        ORDER BY w.created_at DESC
+    """)
     with engine.connect() as conn:
-        rows = conn.execute(
-            text("SELECT * FROM workspaces ORDER BY created_at DESC")
-        ).mappings().all()
-        return [dict(r) for r in rows]
+        return pd.read_sql_query(query, conn)
 
 
-def update_workspace(workspace_id: str, business_name: str, industry: str, monthly_target: float) -> None:
+def update_workspace(
+    workspace_id: str,
+    business_name: str,
+    industry: str,
+    monthly_target: float,
+    owner_name: Optional[str] = None,
+    owner_contact: Optional[str] = None,
+) -> None:
+    now_ts = datetime.now().isoformat()
     with engine.begin() as conn:
+        if owner_name is not None and owner_contact is not None:
+            conn.execute(
+                text("""
+                    UPDATE workspaces
+                    SET business_name = :name,
+                        owner_name = :owner_name,
+                        owner_contact = :owner_contact,
+                        industry = :industry,
+                        monthly_profit_target = :target,
+                        last_updated = :last_updated
+                    WHERE workspace_id = :ws_id
+                """),
+                {
+                    "ws_id": workspace_id,
+                    "name": business_name.strip(),
+                    "owner_name": owner_name.strip() if owner_name.strip() else "Not Provided",
+                    "owner_contact": owner_contact.strip() if owner_contact.strip() else "-",
+                    "industry": industry,
+                    "target": float(monthly_target),
+                    "last_updated": now_ts,
+                },
+            )
+        else:
+            conn.execute(
+                text("""
+                    UPDATE workspaces
+                    SET business_name = :name,
+                        industry = :industry,
+                        monthly_profit_target = :target,
+                        last_updated = :last_updated
+                    WHERE workspace_id = :ws_id
+                """),
+                {
+                    "ws_id": workspace_id,
+                    "name": business_name.strip(),
+                    "industry": industry,
+                    "target": float(monthly_target),
+                    "last_updated": now_ts,
+                },
+            )
+
+
+def clear_workspace_transactions(workspace_id: str) -> None:
+    clean_id = workspace_id.strip().upper()
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM transactions WHERE workspace_id = :ws_id"), {"ws_id": clean_id})
         conn.execute(
-            text("""
-                UPDATE workspaces
-                SET business_name = :name,
-                    industry = :industry,
-                    monthly_profit_target = :target
-                WHERE workspace_id = :ws_id
-            """),
-            {
-                "ws_id": workspace_id,
-                "name": business_name.strip(),
-                "industry": industry,
-                "target": float(monthly_target),
-            },
+            text("UPDATE workspaces SET last_updated = :ts WHERE workspace_id = :ws_id"),
+            {"ts": datetime.now().isoformat(), "ws_id": clean_id},
         )
+
+
+def delete_workspace(workspace_id: str) -> bool:
+    clean_id = workspace_id.strip().upper()
+    if clean_id == "DEMO-STORE":
+        return False
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM transactions WHERE workspace_id = :ws_id"), {"ws_id": clean_id})
+        conn.execute(text("DELETE FROM workspaces WHERE workspace_id = :ws_id"), {"ws_id": clean_id})
+    return True
 
 
 def insert_pos_transaction(
@@ -217,7 +328,6 @@ def insert_pos_transaction(
     gst_percent: float = 5.0,
     timestamp: Optional[str] = None,
 ) -> Dict:
-    """Calculate subtotal, GST, grand total, and net profit, then insert into the user's database."""
     ts = timestamp or datetime.now().isoformat()
     clean_branch = branch.strip() if branch and branch.strip() else "No Branch (Main Store)"
     gross_revenue = round(unit_price * quantity, 2)
@@ -255,6 +365,10 @@ def insert_pos_transaction(
                 "net_profit": net_profit,
             },
         )
+        conn.execute(
+            text("UPDATE workspaces SET last_updated = :ts WHERE workspace_id = :ws_id"),
+            {"ts": datetime.now().isoformat(), "ws_id": workspace_id},
+        )
 
     return {
         "workspace_id": workspace_id,
@@ -278,7 +392,6 @@ def load_workspace_transactions(workspace_id: str) -> pd.DataFrame:
         )
     if not df.empty:
         df["timestamp"] = pd.to_datetime(df["timestamp"], format="ISO8601")
-        # Backfill grand_total for legacy rows if needed
         df["grand_total"] = df.apply(
             lambda r: r["grand_total"] if r["grand_total"] > 0 else round(r["gross_revenue"] + r["gst_amount"], 2),
             axis=1,

@@ -7,7 +7,10 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from database import (
+    clear_workspace_transactions,
     create_workspace,
+    delete_workspace,
+    get_all_workspaces_summary,
     get_workspace,
     init_db,
     insert_pos_transaction,
@@ -23,6 +26,7 @@ st.set_page_config(
 )
 
 API_PUBLIC_URL = os.getenv("API_PUBLIC_URL", "http://localhost:8000")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
 
 st.markdown("""
     <style>
@@ -58,7 +62,12 @@ INDUSTRIES = [
     "Other Commercial Business",
 ]
 
-# Resolve active database workspace from URL query param (?db=DB-XXXXXX) or session state
+if "is_admin" not in st.session_state:
+    st.session_state["is_admin"] = False
+
+if "admin_selected_ws" not in st.session_state:
+    st.session_state["admin_selected_ws"] = None
+
 if "active_workspace_id" not in st.session_state:
     url_db = st.query_params.get("db", "")
     if url_db and get_workspace(url_db):
@@ -70,12 +79,200 @@ active_ws_id = st.session_state["active_workspace_id"]
 workspace = get_workspace(active_ws_id) if active_ws_id else None
 
 # =====================================================================
-# PUBLIC ONBOARDING SCREEN: CREATE A NEW DATABASE OR OPEN EXISTING ONE
+# SUPER ADMIN PORTAL (PAGE 1: BUSINESS CARDS | PAGE 2: DETAIL & EDIT)
+# =====================================================================
+if workspace is None and st.session_state["is_admin"]:
+    selected_admin_id = st.session_state["admin_selected_ws"]
+    selected_ws = get_workspace(selected_admin_id) if selected_admin_id else None
+
+    # -----------------------------------------------------------------
+    # ADMIN PAGE 2: SELECTED BUSINESS DETAILS, TIMESTAMPS, EDIT & ACCESS
+    # -----------------------------------------------------------------
+    if selected_ws is not None:
+        nav_l, nav_r = st.columns([4, 1])
+        with nav_l:
+            if st.button("⬅️ Back to All Businesses"):
+                st.session_state["admin_selected_ws"] = None
+                st.rerun()
+        with nav_r:
+            if st.button("🚪 Logout Admin", use_container_width=True):
+                st.session_state["is_admin"] = False
+                st.session_state["admin_selected_ws"] = None
+                st.rerun()
+
+        created_dt = datetime.fromisoformat(selected_ws["created_at"])
+        updated_dt = datetime.fromisoformat(selected_ws["last_updated"])
+        ws_tx_df = load_workspace_transactions(selected_ws["workspace_id"])
+
+        st.title(f"🏪 {selected_ws['business_name']}")
+        st.caption(f"Database ID: **`{selected_ws['workspace_id']}`** • Industry: **{selected_ws['industry']}**")
+
+        # Timestamps & Live Metrics Row
+        t1, t2, t3, t4 = st.columns(4)
+        t1.metric("📅 Database Created", created_dt.strftime("%d %b %Y"), created_dt.strftime("%I:%M %p"))
+        t2.metric("🕒 Last Updated", updated_dt.strftime("%d %b %Y"), updated_dt.strftime("%I:%M %p"))
+        t3.metric("🧾 Total Bills Synced", len(ws_tx_df), f"₹{ws_tx_df['grand_total'].sum():,.0f} Billed" if not ws_tx_df.empty else "No bills yet")
+        t4.metric("💰 Total Net Profit", f"₹{ws_tx_df['net_profit'].sum():,.0f}" if not ws_tx_df.empty else "₹0", f"Target: ₹{selected_ws['monthly_profit_target']:,.0f}/mo")
+
+        st.divider()
+
+        # Direct Access to Database ID & Live Dashboard
+        st.subheader("🔑 Database Access & Live Dashboard")
+        acc_col1, acc_col2 = st.columns([3, 2], gap="medium")
+        with acc_col1:
+            st.info(
+                f"**Database Access ID:** `{selected_ws['workspace_id']}`\n\n"
+                f"**Direct Bookmark Parameter:** `?db={selected_ws['workspace_id']}`"
+            )
+        with acc_col2:
+            st.write("")
+            if st.button(
+                f"🚀 Open {selected_ws['business_name']} Dashboard",
+                type="primary",
+                use_container_width=True,
+            ):
+                st.session_state["active_workspace_id"] = selected_ws["workspace_id"]
+                st.query_params["db"] = selected_ws["workspace_id"]
+                st.rerun()
+
+        st.divider()
+
+        # Edit Business & Database Settings
+        st.subheader("✏️ Edit Business & Database Details")
+        with st.form("admin_edit_workspace_form"):
+            ed_col1, ed_col2 = st.columns(2)
+            edit_b_name = ed_col1.text_input("Business Name *", value=selected_ws["business_name"])
+            curr_ind_idx = INDUSTRIES.index(selected_ws["industry"]) if selected_ws["industry"] in INDUSTRIES else 0
+            edit_industry = ed_col2.selectbox("Business Type / Industry *", INDUSTRIES, index=curr_ind_idx)
+
+            ed_col3, ed_col4, ed_col5 = st.columns(3)
+            edit_owner = ed_col3.text_input("Owner / Founder Name", value=selected_ws.get("owner_name", ""))
+            edit_contact = ed_col4.text_input("Owner Phone / Email", value=selected_ws.get("owner_contact", ""))
+            edit_target = ed_col5.number_input(
+                "Monthly Profit Target (₹)",
+                min_value=1000.0,
+                value=float(selected_ws["monthly_profit_target"]),
+                step=10000.0,
+            )
+
+            if st.form_submit_button("💾 Save Changes", type="primary", use_container_width=True):
+                if not edit_b_name.strip():
+                    st.error("Business Name cannot be empty.")
+                else:
+                    update_workspace(
+                        workspace_id=selected_ws["workspace_id"],
+                        business_name=edit_b_name,
+                        industry=edit_industry,
+                        monthly_target=edit_target,
+                        owner_name=edit_owner,
+                        owner_contact=edit_contact,
+                    )
+                    st.success("Business details updated and 'Last Updated' timestamp refreshed!")
+                    st.rerun()
+
+        st.divider()
+
+        # Database Maintenance Actions
+        with st.expander("⚠️ Database Maintenance & Reset Options"):
+            m_col1, m_col2 = st.columns(2)
+            with m_col1:
+                if st.button("🧹 Reset / Clear All Bills (Keep Profile)", use_container_width=True):
+                    clear_workspace_transactions(selected_ws["workspace_id"])
+                    st.success(f"All bills cleared for {selected_ws['business_name']}.")
+                    st.rerun()
+            with m_col2:
+                if selected_ws["workspace_id"] == "DEMO-STORE":
+                    st.button("🔒 Demo Store Protected", disabled=True, use_container_width=True)
+                else:
+                    if st.button("🗑️ Delete Database Permanently", use_container_width=True):
+                        delete_workspace(selected_ws["workspace_id"])
+                        st.session_state["admin_selected_ws"] = None
+                        st.warning(f"Deleted {selected_ws['business_name']}.")
+                        st.rerun()
+
+        st.stop()
+
+    # -----------------------------------------------------------------
+    # ADMIN PAGE 1: CLEAN DIRECTORY OF BUSINESS DATABASES CREATED
+    # -----------------------------------------------------------------
+    top_l, top_r = st.columns([4, 1])
+    top_l.title("🛡️ PulseBI — Admin Database Directory")
+    if top_r.button("🚪 Logout Admin", use_container_width=True):
+        st.session_state["is_admin"] = False
+        st.rerun()
+
+    summary_df = get_all_workspaces_summary()
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Total Databases Created", len(summary_df))
+    m2.metric("Total Bills Synced", int(summary_df["total_bills"].sum()))
+    m3.metric("Platform Gross Sales", f"₹{summary_df['total_grand_sales'].sum():,.0f}")
+    m4.metric("Platform Net Profit", f"₹{summary_df['total_net_profit'].sum():,.0f}")
+
+    st.divider()
+
+    hdr_l, hdr_r = st.columns([3, 2])
+    hdr_l.subheader("🏪 Registered Business Databases")
+    search_query = hdr_r.text_input(
+        "Search by Business Name, Owner, or ID",
+        placeholder="Type e.g. Rahman's Cafe...",
+        label_visibility="collapsed",
+    )
+
+    filtered_df = summary_df.copy()
+    if search_query.strip():
+        q = search_query.strip().lower()
+        filtered_df = filtered_df[
+            filtered_df["business_name"].str.lower().str.contains(q)
+            | filtered_df["owner_name"].str.lower().str.contains(q)
+            | filtered_df["workspace_id"].str.lower().str.contains(q)
+        ]
+
+    st.caption("Click on any **Business Name** below to inspect creation/update timestamps, edit details, or access its live dashboard.")
+
+    if filtered_df.empty:
+        st.info("No matching business databases found.")
+    else:
+        cols = st.columns(3, gap="medium")
+        for idx, (_, row) in enumerate(filtered_df.iterrows()):
+            created_str = pd.to_datetime(row["created_at"]).strftime("%d %b %Y")
+            with cols[idx % 3]:
+                with st.container(border=True):
+                    if st.button(
+                        f"🏪 {row['business_name']}",
+                        key=f"select_ws_{row['workspace_id']}",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        st.session_state["admin_selected_ws"] = row["workspace_id"]
+                        st.rerun()
+
+                    st.caption(
+                        f"**Owner:** {row['owner_name']}  \n"
+                        f"**Type:** {row['industry']}  \n"
+                        f"**Created:** {created_str} • **Bills:** {int(row['total_bills'])}"
+                    )
+
+    st.divider()
+    export_df = summary_df.copy()
+    export_df["created_at"] = pd.to_datetime(export_df["created_at"]).dt.strftime("%d %b %Y, %I:%M %p")
+    export_df["last_updated"] = pd.to_datetime(export_df["last_updated"]).dt.strftime("%d %b %Y, %I:%M %p")
+    st.download_button(
+        label="⬇️ Export Full Directory Report (.csv)",
+        data=export_df.to_csv(index=False),
+        file_name=f"PulseBI_Databases_{datetime.now().strftime('%Y%m%d')}.csv",
+        mime="text/csv",
+    )
+
+    st.stop()
+
+# =====================================================================
+# PUBLIC ONBOARDING SCREEN: CREATE DATABASE, OPEN EXISTING, OR ADMIN LOGIN
 # =====================================================================
 if workspace is None:
     st.title("📈 PulseBI — Automated Profit & Growth Tracker")
     st.markdown(
-        "Set up your dedicated business database in seconds. Once created, your database starts **fresh from today's date** "
+        "Create your dedicated business database in seconds. Once created, your database starts **fresh from today's date** "
         "and automatically calculates daily profits, GST, branch performance, and weekly reports."
     )
 
@@ -84,10 +281,13 @@ if workspace is None:
     with col_new:
         st.subheader("🆕 Create Your Business Database")
         with st.form("create_db_form"):
-            new_b_name = st.text_input("1. Enter Your Business Name *", placeholder="e.g., Rahman Supermart")
-            new_b_industry = st.selectbox("2. Select Business Type / Industry *", INDUSTRIES)
+            new_b_name = st.text_input("1. Enter Your Business Name *", placeholder="e.g., Rahman's Cafe")
+            c_owner, c_contact = st.columns(2)
+            new_owner_name = c_owner.text_input("2. Your Name / Founder *", placeholder="e.g., Habeebur Rahman")
+            new_owner_contact = c_contact.text_input("3. Phone or Email (Optional)", placeholder="e.g., 9876543210")
+            new_b_industry = st.selectbox("4. Select Business Type / Industry *", INDUSTRIES)
             new_b_target = st.number_input(
-                "3. Monthly Net Profit Target (₹) *",
+                "5. Monthly Net Profit Target (₹) *",
                 min_value=1000.0,
                 value=100000.0,
                 step=10000.0,
@@ -99,10 +299,16 @@ if workspace is None:
             )
 
             if create_clicked:
-                if not new_b_name.strip():
-                    st.error("Please enter your Business Name before creating the database.")
+                if not new_b_name.strip() or not new_owner_name.strip():
+                    st.error("Please enter both your Business Name and Your Name before creating the database.")
                 else:
-                    created = create_workspace(new_b_name, new_b_industry, new_b_target)
+                    created = create_workspace(
+                        new_b_name,
+                        new_owner_name,
+                        new_owner_contact,
+                        new_b_industry,
+                        new_b_target,
+                    )
                     st.session_state["active_workspace_id"] = created["workspace_id"]
                     st.query_params["db"] = created["workspace_id"]
                     st.rerun()
@@ -127,6 +333,17 @@ if workspace is None:
             st.query_params["db"] = "DEMO-STORE"
             st.rerun()
 
+        st.divider()
+        with st.expander("🛡️ Admin Control Center (Owner Only)"):
+            admin_input = st.text_input("Enter Admin Password", type="password", key="admin_pwd_box")
+            if st.button("Unlock Admin Manager", use_container_width=True):
+                if admin_input == ADMIN_PASSWORD:
+                    st.session_state["is_admin"] = True
+                    st.session_state["admin_selected_ws"] = None
+                    st.rerun()
+                else:
+                    st.error("Incorrect Admin Password.")
+
     st.stop()
 
 # =====================================================================
@@ -135,16 +352,15 @@ if workspace is None:
 created_dt = datetime.fromisoformat(workspace["created_at"])
 df = load_workspace_transactions(workspace["workspace_id"])
 
-# =====================================================================
-# SIDEBAR: BUSINESS PROFILE, SWITCH/CREATE DB & LIVE POS BILLING
-# =====================================================================
 with st.sidebar:
     st.header("🗄️ Active Database")
     st.success(
         f"**ID:** `{workspace['workspace_id']}`\n\n"
+        f"**Owner:** {workspace.get('owner_name', 'Not Provided')}\n\n"
         f"**Created On:** {created_dt.strftime('%d %b %Y, %I:%M %p')}"
     )
-    if st.button("➕ Create / Switch Database", use_container_width=True):
+    btn_label = "⬅️ Back to Admin Manager" if st.session_state["is_admin"] else "➕ Create / Switch Database"
+    if st.button(btn_label, use_container_width=True):
         st.session_state["active_workspace_id"] = None
         if "db" in st.query_params:
             del st.query_params["db"]
@@ -169,10 +385,6 @@ with st.sidebar:
                 st.rerun()
 
     st.divider()
-
-    # -----------------------------------------------------------------
-    # LIVE POS BILLING SECTION (DYNAMIC BRANCH + GRAND TOTAL BLUEPRINT)
-    # -----------------------------------------------------------------
     st.header("⚡ Live POS Billing Entry")
     st.caption(f"API Webhook: `{API_PUBLIC_URL}/webhook/pos`")
 
@@ -200,7 +412,6 @@ with st.sidebar:
     unit_price = col_p.number_input("Selling Price (₹)", min_value=0.0, value=250.0, step=10.0)
     unit_cost = col_c.number_input("Purchase Cost (₹)", min_value=0.0, value=150.0, step=10.0)
 
-    # Live Grand Total Blueprint Calculation
     base_subtotal = round(unit_price * qty, 2)
     gst_amount = round(base_subtotal * (gst_percent / 100.0), 2)
     grand_total = round(base_subtotal + gst_amount, 2)
@@ -268,12 +479,10 @@ if df.empty:
 
     st.info(
         f"🎉 Your database **`{workspace['workspace_id']}`** was created on **{created_dt.strftime('%d %b %Y')}** "
-        f"and is actively listening for bills! Use the **Live POS Billing Entry** panel on the left sidebar to push your first bill "
-        f"and watch your daily, weekly, monthly, and branch charts populate live."
+        f"and is actively listening for bills! Use the **Live POS Billing Entry** panel on the left sidebar to push your first bill."
     )
     st.stop()
 
-# Compute KPIs when transactions exist
 df["date"] = df["timestamp"].dt.date
 today_df = df[df["date"] == today_date]
 yesterday_df = df[df["date"] == yesterday_date]
